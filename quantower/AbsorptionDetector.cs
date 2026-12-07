@@ -1,9 +1,15 @@
 // Absorption-Detektor für Quantower
-// Markiert Kerzen mit sehr viel Volumen, bei denen sich der Preis aber kaum bewegt.
-// Richtung über das Delta:
-//   - viele aggressive Verkäufer, Preis fällt trotzdem nicht  -> Kauf-Absorption (bullisch, grün)
-//   - viele aggressive Käufer,   Preis steigt trotzdem nicht  -> Verkauf-Absorption (bärisch, rot)
-// Markiert wird die Preisstufe der Kerze, auf der die aggressive Seite am meisten gehandelt hat.
+//
+// Methode "Am Hoch/Tief" (Standard):
+//   - Am Tief der Kerze wird viel aggressiv verkauft, die Kerze schließt aber deutlich höher
+//     -> die Verkäufer wurden absorbiert -> Kauf-Absorption (bullisch, grün)
+//   - Am Hoch der Kerze wird viel aggressiv gekauft, die Kerze schließt aber deutlich tiefer
+//     -> die Käufer wurden absorbiert -> Verkauf-Absorption (bärisch, rot)
+//
+// Methode "Ganze Kerze":
+//   - Kerze mit viel Volumen, aber kleiner Bewegung. Richtung über das Delta.
+//
+// Markiert wird die Preisstufe, auf der die aggressive Seite am meisten gehandelt hat.
 
 using System;
 using System.Collections.Generic;
@@ -19,19 +25,31 @@ namespace BubblesIndicator
     {
         #region Einstellungen
 
+        [InputParameter("Methode", 5, variants: new object[] { "Am Hoch/Tief (empfohlen)", 0, "Ganze Kerze", 1 })]
+        public int Mode = 0;
+
         [InputParameter("Durchschnitt über X Bars", 10, 3, 500, 1, 0)]
         public int AverageBars = 20;
 
-        [InputParameter("Volumen mind. x-fach Durchschnitt", 20, 1, 20, 0.1, 1)]
-        public double VolumeFactor = 2.0;
+        [InputParameter("Volumen mind. x-fach Durchschnitt", 20, 0, 20, 0.1, 1)]
+        public double VolumeFactor = 1.2;
 
-        [InputParameter("Kerzengröße max. x-fach Durchschnitt", 30, 0.05, 5, 0.05, 2)]
-        public double RangeFactor = 0.7;
+        [InputParameter("[Hoch/Tief] Anzahl Preisstufen am Rand", 22, 1, 20, 1, 0)]
+        public int EdgeLevels = 3;
 
-        [InputParameter("Delta mind. % vom Volumen (für Richtung)", 40, 0, 100, 1, 0)]
+        [InputParameter("[Hoch/Tief] Aggressives Volumen am Rand mind. % der Kerze", 24, 1, 100, 1, 0)]
+        public int EdgeSharePercent = 20;
+
+        [InputParameter("[Hoch/Tief] Schluss mind. % der Kerze vom Rand weg", 26, 0, 100, 1, 0)]
+        public int RejectPercent = 50;
+
+        [InputParameter("[Ganze Kerze] Kerzengröße max. x-fach Durchschnitt", 30, 0.05, 5, 0.05, 2)]
+        public double RangeFactor = 0.8;
+
+        [InputParameter("[Ganze Kerze] Delta mind. % vom Volumen", 40, 0, 100, 1, 0)]
         public int MinDeltaPercent = 10;
 
-        [InputParameter("Auch neutrale Absorption zeigen (gelb)", 50)]
+        [InputParameter("[Ganze Kerze] Auch neutrale zeigen (gelb)", 50)]
         public bool ShowNeutral = false;
 
         [InputParameter("Nur abgeschlossene Kerzen", 60)]
@@ -196,31 +214,96 @@ namespace BubblesIndicator
             double vol = bar.Volume;
             double range = bar.High - bar.Low;
 
-            // Viel Aufwand (Volumen) ...
+            // Genug Aufwand (Volumen)?
             if (vol < VolumeFactor * avgVol) return false;
-            // ... aber wenig Ergebnis (Bewegung)
-            if (avgRange > 0 && range > RangeFactor * avgRange) return false;
-
-            var va = bar.VolumeAnalysisData;
-            double delta = va?.Total != null ? va.Total.Delta : 0;
-            double deltaPct = vol > 0 ? 100.0 * delta / vol : 0;
 
             int side;
-            if (deltaPct <= -MinDeltaPercent) side = 1;       // Verkäufer aggressiv, Preis hält -> bullisch
-            else if (deltaPct >= MinDeltaPercent) side = -1;  // Käufer aggressiv, Preis hält -> bärisch
-            else side = 0;
+            double price;
+            if (Mode == 0)
+            {
+                if (!TryEdgeAbsorption(bar, vol, range, out side, out price))
+                    return false;
+            }
+            else
+            {
+                // Wenig Ergebnis (Bewegung)?
+                if (avgRange > 0 && range > RangeFactor * avgRange) return false;
 
-            if (side == 0 && !ShowNeutral)
-                return false;
+                var va = bar.VolumeAnalysisData;
+                double delta = va?.Total != null ? va.Total.Delta : 0;
+                double deltaPct = vol > 0 ? 100.0 * delta / vol : 0;
+
+                if (deltaPct <= -MinDeltaPercent) side = 1;       // Verkäufer aggressiv, Preis hält -> bullisch
+                else if (deltaPct >= MinDeltaPercent) side = -1;  // Käufer aggressiv, Preis hält -> bärisch
+                else side = 0;
+
+                if (side == 0 && !ShowNeutral)
+                    return false;
+
+                price = FindAbsorptionPrice(bar, side);
+            }
 
             signal = new Signal
             {
                 BarIndex = i,
                 Side = side,
                 VolumeRatio = vol / avgVol,
-                Price = FindAbsorptionPrice(bar, side)
+                Price = price
             };
             return true;
+        }
+
+        // Absorption am Rand der Kerze:
+        // unten viel aggressives Verkaufen + Schluss weit oben  -> bullisch
+        // oben  viel aggressives Kaufen    + Schluss weit unten -> bärisch
+        private bool TryEdgeAbsorption(HistoryItemBar bar, double vol, double range, out int side, out double price)
+        {
+            side = 0;
+            price = 0;
+
+            var levels = bar.VolumeAnalysisData?.PriceLevels;
+            if (levels == null || levels.Count == 0 || vol <= 0 || range <= 0)
+                return false;
+
+            var prices = new List<double>(levels.Keys);
+            prices.Sort();
+            int k = Math.Min(EdgeLevels, prices.Count);
+
+            // Unterer Rand
+            double sellLow = 0, buyLow = 0, bestLowVal = -1, bestLowPrice = bar.Low;
+            for (int a = 0; a < k; a++)
+            {
+                var item = levels[prices[a]];
+                sellLow += item.SellVolume;
+                buyLow += item.BuyVolume;
+                if (item.SellVolume > bestLowVal) { bestLowVal = item.SellVolume; bestLowPrice = prices[a]; }
+            }
+
+            // Oberer Rand
+            double buyHigh = 0, sellHigh = 0, bestHighVal = -1, bestHighPrice = bar.High;
+            for (int a = prices.Count - k; a < prices.Count; a++)
+            {
+                var item = levels[prices[a]];
+                buyHigh += item.BuyVolume;
+                sellHigh += item.SellVolume;
+                if (item.BuyVolume > bestHighVal) { bestHighVal = item.BuyVolume; bestHighPrice = prices[a]; }
+            }
+
+            double minEdge = EdgeSharePercent / 100.0 * vol;
+            double reject = RejectPercent / 100.0 * range;
+
+            bool bull = sellLow >= minEdge && sellLow > buyLow && (bar.Close - bar.Low) >= reject;
+            bool bear = buyHigh >= minEdge && buyHigh > sellHigh && (bar.High - bar.Close) >= reject;
+
+            if (bull && bear)
+            {
+                // Beides gleichzeitig (selten): die stärkere Seite nehmen
+                if (sellLow >= buyHigh) bear = false; else bull = false;
+            }
+
+            if (bull) { side = 1; price = bestLowPrice; return true; }
+            if (bear) { side = -1; price = bestHighPrice; return true; }
+            return false;
         }
 
         // Preisstufe, auf der die aggressive Seite am meisten gehandelt hat.
