@@ -67,6 +67,9 @@ namespace BubblesIndicator
         [InputParameter("Volumen-Faktor als Text anzeigen", 100)]
         public bool ShowLabel = true;
 
+        [InputParameter("Status-Zeile oben links anzeigen", 105)]
+        public bool ShowStatus = true;
+
         [InputParameter("Kauf-Absorption Farbe", 110)]
         public Color BullColor = Color.FromArgb(0, 200, 120);
 
@@ -139,10 +142,21 @@ namespace BubblesIndicator
             using (var neutralPen = new Pen(NeutralColor, 1.5f) { DashStyle = DashStyle.Dash })
             using (var font = new Font("Segoe UI", 8f, FontStyle.Bold))
             {
+                int signals = 0, barsWithLevels = 0, barsWithVolume = 0, visibleBars = 0;
+                for (int i = left; i <= right; i++)
+                {
+                    var vb = GetBar(i);
+                    if (vb == null) continue;
+                    visibleBars++;
+                    if (vb.VolumeAnalysisData?.PriceLevels != null && vb.VolumeAnalysisData.PriceLevels.Count > 0) barsWithLevels++;
+                    if (GetVolume(vb) > 0) barsWithVolume++;
+                }
+
                 for (int i = start; i <= end; i++)
                 {
                     if (!TryGetSignal(i, out var s))
                         continue;
+                    if (i >= left) signals++;
 
                     Brush brush = s.Side > 0 ? bullBrush : s.Side < 0 ? bearBrush : neutralBrush;
                     Pen pen = s.Side > 0 ? bullPen : s.Side < 0 ? bearPen : neutralPen;
@@ -178,10 +192,24 @@ namespace BubblesIndicator
                         gr.DrawString(text, font, brush, x - size.Width / 2, ty);
                     }
                 }
+
+                if (ShowStatus)
+                {
+                    string status = $"Absorption: {signals} Signale im Bild | Bars sichtbar: {visibleBars} | " +
+                                    $"mit Volumen: {barsWithVolume} | mit Preisstufen-Daten: {barsWithLevels}";
+                    gr.DrawString(status, font, Brushes.Gray, rect.Left + 8, rect.Top + 22);
+                }
             }
 
             gr.ResetClip();
             gr.SmoothingMode = oldSmoothing;
+        }
+
+        // Volumen aus der Volume-Analyse (passt zu den Preisstufen), sonst Kerzen-Volumen
+        private static double GetVolume(HistoryItemBar bar)
+        {
+            double v = bar.VolumeAnalysisData?.Total?.Volume ?? 0;
+            return v > 0 ? v : bar.Volume;
         }
 
         private HistoryItemBar GetBar(int index) =>
@@ -201,7 +229,7 @@ namespace BubblesIndicator
             {
                 var b = GetBar(j);
                 if (b == null) continue;
-                sumVol += b.Volume;
+                sumVol += GetVolume(b);
                 sumRange += b.High - b.Low;
                 n++;
             }
@@ -211,7 +239,7 @@ namespace BubblesIndicator
             double avgRange = sumRange / n;
             if (avgVol <= 0) return false;
 
-            double vol = bar.Volume;
+            double vol = GetVolume(bar);
             double range = bar.High - bar.Low;
 
             // Genug Aufwand (Volumen)?
